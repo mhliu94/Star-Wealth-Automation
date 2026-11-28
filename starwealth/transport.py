@@ -2,6 +2,7 @@ from starwealth import latency
 import http.client
 import json
 import ssl
+import threading
 import time
 import uuid
 from .crypto import TemporarySession, compact, encrypt, decrypt, signature
@@ -33,6 +34,8 @@ class Transport:
     def __init__(self, device, timeout=20):
         self.device = device
         self.timeout = timeout
+        self._tls = ssl.create_default_context()
+        self._market = threading.local()
 
     @latency.timed("broker_request", "call", arg=1)
     def call(self, operation, params, user=None, trade=None, request_id=None):
@@ -106,13 +109,38 @@ class Transport:
         return envelope["result"]
 
     def post(self, host, path, headers, body, method="POST"):
-        connection = http.client.HTTPSConnection(host, timeout=self.timeout, context=ssl.create_default_context())
+        # The two read-only market RPCs share an origin. Authentication and
+        # financial writes always use a fresh connection and a single attempt.
+        reusable = (host, path) in (OPERATIONS["market_status"][:2], OPERATIONS["quote"][:2])
+        cached = getattr(self._market, "connection", None) if reusable else None
+        if cached is not None:
+            self._market.connection = None
+            if cached.host != host:
+                cached.close()
+                cached = None
+        if cached is not None:
+            try:
+                return self._exchange(cached, path, headers, body, method, reusable)
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                # A peer can close an idle keep-alive. Only these idempotent
+                # market reads get one attempt on a new socket.
+                pass
+        connection = http.client.HTTPSConnection(host, timeout=self.timeout, context=self._tls)
+        return self._exchange(connection, path, headers, body, method, reusable)
+
+    def _exchange(self, connection, path, headers, body, method, reusable):
+        keep = False
         try:
             connection.request(method, path, headers=headers, body=body)
             response = connection.getresponse()
             raw = response.read(8 * 1024 * 1024 + 1)
             if len(raw) > 8 * 1024 * 1024:
                 raise ProtocolError("Broker response exceeds size limit")
-            return response.status, response.getheader("Content-Type", ""), raw
+            result = response.status, response.getheader("Content-Type", ""), raw
+            if reusable and 200 <= response.status < 300 and not response.will_close and response.isclosed():
+                self._market.connection = connection
+                keep = True
+            return result
         finally:
-            connection.close()
+            if not keep:
+                connection.close()
