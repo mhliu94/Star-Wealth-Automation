@@ -22,6 +22,7 @@ def same_action(stored_payload, command):
 class Journal:
     def __init__(self, path):
         path = Path(path)
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(path, timeout=10)
         self.db.execute("PRAGMA synchronous=FULL")
@@ -38,6 +39,31 @@ class Journal:
 
     def close(self):
         self.db.close()
+
+    def has_unresolved_write(self, execution_db, lane, current_intent=None):
+        from .fok import FokExecutor
+        rows = self.db.execute("""SELECT intent,operation,state FROM intents
+            WHERE state IN ('unknown','pending') AND operation IN ('create','cancel')""")
+        for intent, operation, state in rows:
+            if intent == current_intent and state == "pending" and self.db.execute(
+                    "SELECT 1 FROM attempts WHERE intent=? AND auth_rejection IS NOT NULL LIMIT 1", (intent,)).fetchone():
+                continue
+            if operation == "create":
+                known = execution_db.execute("SELECT state,order_id FROM fok_intents WHERE intent_id=?", (intent,)).fetchone()
+                if known and known[0] == "confirmed" and known[1]:
+                    continue
+            else:
+                attempt = self.db.execute("SELECT params FROM attempts WHERE intent=? ORDER BY created DESC LIMIT 1", (intent,)).fetchone()
+                ticket = str(json.loads(attempt[0]).get("orderId", "")) if attempt else ""
+                owner = lane.owner(ticket) if ticket else None
+                if owner and owner[1] == "done":
+                    continue
+                known = execution_db.execute("SELECT intent_id,state FROM fok_intents WHERE order_id=?", (ticket,)).fetchone()
+                if known and FokExecutor.cancel_intent_id(known[0]) == intent:
+                    if known[1] == "confirmed" or (state == "pending" and lane.owns(known[0])):
+                        continue
+            return True
+        return False
 
     def associate(self, intent, command_id, client_order_id=None):
         """Save command attribution before submission, including across a crash."""

@@ -5,6 +5,8 @@ live book. A market order's notional check is an estimate, not an execution-pric
 guarantee. Routing, scheduling and the account enable switch belong to the runner.
 """
 from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from decimal import Decimal, ROUND_FLOOR
 import hashlib
 import json
@@ -58,6 +60,8 @@ class BrokerAdapter:
                              if max_notional is not None else None)
         self.sleep = sleep
         self.stop_requested = stop_requested
+        self._risk_reads = None
+        self._budget_job = ContextVar("star_budget_check",default=None)
         self.fok = None
         if execution_path is not None:
             from .fok import FokExecutor
@@ -68,11 +72,160 @@ class BrokerAdapter:
                 submission_delay_seconds=fok_submission_delay_seconds, cancel_after_seconds=ioc_cancel_after_seconds)
 
     def close(self):
+        if getattr(self,"ticket_lane",None) is not None:
+            self.ticket_lane.close()
+            self.ticket_lane=None
+        if self._risk_reads is not None:
+            self._risk_reads.shutdown(wait=True)
+            self._risk_reads = None
         if self.fok is not None:
             self.fok.close()
+        if callable(getattr(type(self.client),"close_market_reads",None)):
+            self.client.close_market_reads()
 
     def recover(self):
-        return self.fok.recover_pending() if self.live and self.fok else []
+        if not self.live or self.fok is None:
+            return []
+        lane = getattr(self,"ticket_lane",None)
+        if lane is None:
+            return self.fok.recover_pending()
+        results = []
+        for pending in self.fok.pending():
+            key = pending["intent_id"]
+            if lane.owns(key):
+                continue
+            try:
+                outcome = self.fok.execute(pending["command"],key)
+            except OutcomeUnknown:
+                results.append({"state":"unknown","order_id":pending["order_id"]})
+            else:
+                results.append(outcome)
+                current = self.fok._row(key)
+                if current["state"] == "confirmed":
+                    lane.finish(key,terminal=True,filled=current["filled"])
+        return results
+
+    def start_ticket_lane(self, account_id):
+        from .ticket_lane import TicketLane
+        from .transport import Transport
+        if not self.live or self.fok is None:
+            return
+        transport = getattr(self.client, "transport", None)
+        if isinstance(transport, Transport):
+            transport.start_preconnect()
+        self.ticket_lane = TicketLane(self.fok.path.with_suffix(".tickets.sqlite3"),account_id,self._settle_ticket,blocked_error=OutcomeUnknown)
+        self._restore_open_creates(account_id)
+        for record in self.ticket_lane.pending():
+            self.ticket_lane.submit(record["command"])
+
+    def _restore_open_creates(self, account_id):
+        import sqlite3
+        from contextlib import closing, nullcontext
+        reports = self.fok.path.with_name("ktrader-reports.sqlite3")
+        reader = closing(sqlite3.connect(reports.resolve().as_uri()+"?mode=ro", uri=True)) if reports.is_file() else nullcontext(None)
+        rows = self.journal.db.execute("""SELECT i.intent,i.result,a.params FROM intents i JOIN attempts a ON a.request_id=i.request_id
+            WHERE i.operation='create' AND i.state='acknowledged' AND i.result IS NOT NULL""")
+        with reader as db:
+            for key, result, params in rows:
+                ticket = json.loads(result).get("orderId")
+                order = json.loads(params)
+                if not ticket or order.get("marketCode") != "US":
+                    continue
+                if order.get("subAccountId") != self.client.state["account"]["subAcctId"]:
+                    continue
+                owner = self.ticket_lane.owner(str(ticket))
+                if owner and owner[1] == "done":
+                    continue
+                fok = self.fok._row(key)
+                if fok and fok["state"] == "confirmed" and fok["order_id"] == str(ticket):
+                    if owner:
+                        self.ticket_lane.finish(key, terminal=True, filled=fok["filled"])
+                    continue
+                last = db.execute("SELECT payload FROM report_orders WHERE account=? AND order_id=?",
+                                  (account_id,str(ticket))).fetchone() if db else None
+                if owner is None:
+                    self.ticket_lane.register(key, str(ticket), order["stockCode"], {1:"BUY",2:"SELL"}[order["direction"]],
+                                              order["quantity"], order.get("price"), resting_fill=0)
+                if last:
+                    self.ticket_lane.observe([json.loads(last[0])])
+
+    def _settle_ticket(self, key):
+        from contextlib import closing, ExitStack
+        from .journal import Journal
+        from .fok import FokExecutor
+        def never_submit(*args):
+            raise OutcomeUnknown("A ticket follow-up cannot submit an order")
+        authorization = None
+        def cancel(oid, cid):
+            kwargs = {"authorization": authorization.result()} if authorization is not None else {}
+            return self.client.cancel(oid, journal=journal, intent_id=cid, live=True, **kwargs)
+        with ExitStack() as resources, closing(Journal(self.journal.path)) as journal, closing(FokExecutor(self.fok.path,
+                submit=never_submit, detail=self.order_view,
+                cancel=cancel,
+                resolve_cancel=lambda cid:journal.get(cid) is not None, acknowledged_ticket=journal.acknowledged_ticket,
+                cancel_uncertain=self.ticket_lane.block_ticket,clock=self.fok.clock,sleep=self.fok.sleep,
+                cancel_after_seconds=self.fok.cancel_after_seconds)) as executor:
+            row = executor._row(key)
+            if not row or not row["order_id"]:
+                raise OutcomeUnknown("Missing exact StarWealth follow-up ticket")
+            if (not row["cancel_started"] and row["state"] == "submitted"
+                    and callable(getattr(type(self.client), "prepare_cancel", None))):
+                reads = resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="star-cancel-auth"))
+                authorization = reads.submit(self.client.prepare_cancel, row["order_id"], executor.cancel_intent_id(key))
+            executor.execute(json.loads(row["command"]),key)
+            row = executor._row(key)
+            if row["state"] != "confirmed":
+                raise OutcomeUnknown("Exact ticket remains unconfirmed")
+            self.ticket_lane.finish(key,terminal=True,filled=row["filled"])
+
+    def _handoff(self, key, ticket, expected):
+        self.ticket_lane.register(key,ticket,expected["symbol"],expected["side"],
+                                  expected["quantity"],expected["limit_price"])
+        self.ticket_lane.submit(key)
+        return {"state":"acknowledged","order_id":ticket,"completion_pending":True}
+
+    def _with_budget(self, command, action):
+        lane = getattr(self,"ticket_lane",None)
+        if lane is None:
+            return action()
+        price,stock,side = command.get("limit_price"),command.get("symbol"),command.get("side")
+        lane.await_capacity(exclusive=price is None)
+        holds = lane.reservations(side, stock if side=="SELL" else None)
+        if not holds:
+            return action()
+        if price is None and (side == "BUY" or command.get("qty_shares") is None):
+            raise ValueError("An overlapping market order requires a verified spending or share limit")
+        def verify():
+            quantity=decimal_value(command["qty_shares"],"quantity")
+            if side == "BUY":
+                value=self.client.bid_ask(stock)
+                if value.get("currency")!="USD" or quantity*decimal_value(price,"limit price")+sum(q*p for q,p in holds.values()) > decimal_value(value["singleCashPurchasingPower"],"cash"):
+                    raise ValueError("Buy exceeds verified USD cash after outstanding reservations")
+            elif side == "SELL":
+                from .account_data import normalize_holdings
+                fresh=normalize_holdings(self.client.holdings(),sub_account_id=self.client.state["account"]["subAcctId"])
+                positions=[p for p in fresh if p["symbol"]==stock]
+                if len(positions)!=1 or quantity+sum(q for q,_ in holds.values())>decimal_value(positions[0]["available_qty"],"available quantity"):
+                    raise ValueError("Sell exceeds verified shares after outstanding reservations")
+        if not callable(getattr(type(self.client),"ticket_market",None)):
+            verify()
+            return action()
+        if self._risk_reads is None:
+            self._risk_reads=ThreadPoolExecutor(max_workers=1,thread_name_prefix="star-budget-read")
+        future=self._risk_reads.submit(verify)
+        token=self._budget_job.set(future)
+        try:
+            return action()
+        finally:
+            self._budget_job.reset(token)
+            wait((future,))
+
+    def _admit(self, current_intent=None):
+        if self.stop_requested():
+            raise ValueError("Shutdown requested before order submission")
+        self.ticket_lane.check_writable()
+        if self.journal.has_unresolved_write(self.fok.db, self.ticket_lane, current_intent):
+            raise ValueError("Account has an unresolved ticket; reconciliation required")
 
     def _resolve_submit(self, identity):
         prior = self.journal.get(identity)
@@ -100,6 +253,14 @@ class BrokerAdapter:
             raise OutcomeUnknown("Exact order detail could not confirm the requested ticket") from exc
 
     def _cancel(self, order_id, identity):
+        lane = getattr(self,"ticket_lane",None)
+        owner = lane.owner(str(order_id)) if lane is not None else None
+        if owner and self.fok and self.fok._row(owner[0]) is not None:
+            lane.wait_ticket(owner[0])
+            row = self.fok._row(owner[0])
+            if row["state"] != "confirmed":
+                raise OutcomeUnknown("Exact IOC cancellation is already owned; reconcile the original ticket")
+            return {"orderId":str(order_id)}
         return self.client.cancel(str(order_id), journal=self.journal, intent_id=identity, live=self.live)
 
     def execute(self, command):
@@ -112,10 +273,17 @@ class BrokerAdapter:
         is_timed_cancel = command.get("type") in {"LIMIT_ORDER_IOC", "LIMIT_ORDER_FOK"} or (
             command.get("type") == "LIMIT_ORDER" and
             (command.get("time_in_force") in ("IOC", "FOK") or command.get("cancel_unfilled") is True))
-        if self.live and self.fok and self.fok.pending():
+        lane = getattr(self,"ticket_lane",None)
+        def unsafe_pending():
+            return self.fok and any(not lane or not lane.owns(row["intent_id"]) for row in self.fok.pending())
+        if self.live and unsafe_pending():
             self.recover()
-            if self.fok.pending():
+            if unsafe_pending():
+                if lane:
+                    raise ValueError("Account has an unresolved ticket; reconciliation required")
                 raise OutcomeUnknown("An earlier FOK remains unresolved; new submissions are paused")
+        if self.live and lane:
+            self._admit()
         if is_timed_cancel:
             kind, tif = command.get("type"), command.get("time_in_force")
             if (tif not in (None, "DAY", "FOK", "IOC") or
@@ -138,8 +306,13 @@ class BrokerAdapter:
                 return {**result, "synthetic_fok": True}
             if self.fok is None:
                 raise ValueError("Synthetic FOK requires persistent execution state")
-            return self.fok.execute(fok_command, intent_id(command))
-        return self._execute_order(command)
+            return self._with_budget(command, lambda:self.fok.execute(fok_command,intent_id(command),handoff=self._handoff if lane else None))
+        result = self._with_budget(command,lambda:self._execute_order(command))
+        if lane and self.live and result.get("order_id"):
+            key = intent_id(command)
+            lane.register(key, result["order_id"], result["symbol"], result["side"], result["quantity"], command.get("limit_price"))
+            lane.finish(key,terminal=False,filled=0)
+        return result
 
     def _execute_order(self, command):
         if not isinstance(command, dict):
@@ -184,7 +357,8 @@ class BrokerAdapter:
         # Avoid quote/authentication traffic for an already submitted live intent.
         if self.live:
             self.journal.assert_new(identity)
-        status = self.client.market_status().get("status")
+        check = self.client.ticket_market() if callable(getattr(type(self.client),"ticket_market",None)) else None
+        status = (check.market if check is not None else self.client.market_status()).get("status")
         sessions = {"OPEN": "regular", "PRE_OPEN": "extended", "AFTER_OPEN": "extended", "NIGHT": "overnight"}
         if status not in sessions:
             raise ValueError("Broker session is closed or unsupported")
@@ -220,6 +394,14 @@ class BrokerAdapter:
         if self.stop_requested():
             raise ValueError("Shutdown requested before order submission")
         options = {}
+        if check is not None:
+            options["market_check"] = check
+            lane = getattr(self, "ticket_lane", None)
+            if lane is not None:
+                options["admit"] = lambda: self._admit(identity)
+                pending = self._budget_job.get()
+                if pending is not None:
+                    options["verify_budget"] = pending.result
         if command.get("deadline") is not None:
             options["deadline"] = datetime.fromisoformat(command["deadline"].replace("Z", "+00:00")).timestamp()
         result = self.client.submit(order, journal=self.journal, intent_id=identity,

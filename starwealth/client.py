@@ -1,6 +1,10 @@
 from datetime import date, datetime, timedelta
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from contextlib import contextmanager
+from copy import deepcopy
 from zoneinfo import ZoneInfo
 from .auth import Auth
 from .errors import AuthenticationRequired, BrokerError, USER_SESSION_ERRORS, TRADE_SESSION_ERRORS, OutcomeUnknown, ProtocolError
@@ -10,12 +14,86 @@ from .storage import load_private, save_private
 from .transport import Transport
 
 
+@dataclass(frozen=True, repr=False)
+class _TicketMarket:
+    owner: object
+    session: str
+    observed: float
+    market: dict
+
+
+@dataclass(repr=False)
+class _CancelAuthorization:
+    owner: object
+    ticket: str
+    intent: str
+    binding: tuple
+    checked_at: float
+    used: bool = False
+
+
 class Client:
     def __init__(self, state, credentials=None, transport=None, persist=lambda: None):
         self.session_lock = threading.RLock()
         self.state = state
         self.transport = transport or Transport(state["device"])
         self.auth = Auth(state, credentials or {}, self.transport, persist)
+        self._market_reads = None
+        self._user_view = None
+        self._view_lock = threading.Lock()
+        self._trade_queue = threading.Condition()
+        self._trade_owner = None
+        self._waiting_cancels = 0
+
+    def _read_user(self):
+        # Market, holdings and status reads use the broker-validated user
+        # session only. A trade-key renewal need not block these independent
+        # reads. Revocation still follows the normal single read retry path.
+        self.auth._check_gate()
+        with self._view_lock:
+            saved = self._user_view
+            if (saved and saved.get("session")==self.state["user"].get("session")
+                    and saved.get("uin")==self.state["user"].get("uin")
+                    and saved.get("rndkey")==self.state["user"].get("rndkey")
+                    and not self.state.get("metadata_pending") and self.auth._fresh(saved,"session")):
+                return deepcopy(saved)
+        with self.session_lock:
+            self.auth.ensure_user()
+            user = deepcopy(self.state["user"])
+            with self._view_lock:
+                self._user_view = user
+            return deepcopy(user)
+
+    @contextmanager
+    def _trade_phase(self, *, cancel=False):
+        # Renewal and writes share a rotating broker key. Allow due exact
+        # cancellations between a subsequent order's preparation and send.
+        thread = threading.get_ident()
+        with self._trade_queue:
+            nested = self._trade_owner == thread
+            if not nested:
+                self._waiting_cancels += int(cancel)
+                try:
+                    self._trade_queue.wait_for(lambda:self._trade_owner is None and (cancel or not self._waiting_cancels))
+                    self._trade_owner = thread
+                finally:
+                    self._waiting_cancels -= int(cancel)
+        try:
+            with self.session_lock:
+                yield
+        finally:
+            if not nested:
+                with self._trade_queue:
+                    self._trade_owner = None
+                    self._trade_queue.notify_all()
+
+    def _trade_binding(self):
+        user, trade = self.state["user"], self.state.get("trade", {})
+        return (self.state["account"]["subAcctId"], user.get("uin"), user.get("session"), user.get("rndkey"),
+                trade.get("session2"), trade.get("rndkey"))
+
+    def _validate_trade(self):
+        self.auth.validate_trade()
 
     @classmethod
     def load(cls, profile, credentials=None):
@@ -31,9 +109,7 @@ class Client:
     def read(self, operation, params):
         if operation not in {"orders", "holdings", "assets", "asset_summary", "bid_ask", "detail", "user_info", "market_status", "quote"}:
             raise ValueError("Not a read operation")
-        with self.session_lock:
-            self.auth.ensure_user()
-            user = dict(self.state["user"])
+        user = self._read_user()
         for attempt in range(2):
             try:
                 return self.transport.call(operation, params, user=user)
@@ -149,13 +225,28 @@ class Client:
         market = self.market_status()
         return freshness_report(stock, market, self.quote(stock))
 
+    def ticket_market(self):
+        session = self._read_user().get("session")
+        market = self.market_status()
+        return _TicketMarket(self,session,time.monotonic(),market)
+
+    def close_market_reads(self):
+        if self._market_reads is not None:
+            self._market_reads.shutdown(wait=True)
+            self._market_reads = None
+        if isinstance(self.transport, Transport):
+            self.transport.close_preconnect()
+
     def prepare(self, order: Order, *, max_notional=None):
+        return self._read_plan(order,max_notional)[0]
+
+    def _read_plan(self, order: Order, max_notional):
         order.validate()
         for attempt in range(3):
             market = self.market_status()
             quote = self.quote(order.symbol)
             try:
-                return build_order(order, market, quote, self.account_params(), max_notional=max_notional)
+                return build_order(order, market, quote, self.account_params(), max_notional=max_notional), market, quote
             except StaleQuoteError:
                 if attempt == 2:
                     raise
@@ -166,39 +257,104 @@ class Client:
         return self.read("detail", {**self.account_params(), "orderId": str(order_id),
             "orderSubAccountId": self.state["account"]["subAcctId"], "showFee": True})
 
-    def submit(self, order, *, journal, intent_id, live=False, max_notional=None, deadline=None):
+    def submit(self, order, *, journal, intent_id, live=False, max_notional=None, deadline=None, market_check=None, admit=None, verify_budget=None):
         if not live:
             return {"dry_run": True, **self.prepare(order, max_notional=max_notional)}
         if max_notional is None:
             raise ValueError("Set max_notional for live submission")
         order.validate()
         journal.assert_new(intent_id)
-        plan = self._prepare_live(order, max_notional)
-        return self._write("create", plan["params"], journal, intent_id,
-            refresh=lambda: self._prepare_live(order, max_notional)["params"], deadline=deadline)
+        plan, market, quote, binding = self._prepare_live(order, max_notional, market_check)
+        if verify_budget is not None:
+            verify_budget()
+        with self._trade_phase():
+            if (self._trade_binding() != binding
+                    or not self.auth._fresh(self.state.get("user"),"session")
+                    or not self.auth._fresh(self.state.get("trade"),"session2")):
+                plan,market,quote,binding = self._prepare_live(order,max_notional)
+            # Validate the signed ticket's notional, session and quote again at send.
+            # A slow cancel on the same session can consume the quote's freshness.
+            try:
+                plan = build_order(order,market,quote,self.account_params(),max_notional=max_notional)
+            except StaleQuoteError:
+                plan,market,quote = self._read_plan(order,max_notional)
+            return self._write("create", plan["params"], journal, intent_id, admit=admit,
+                refresh=lambda: self._prepare_live(order, max_notional)[0]["params"], deadline=deadline)
 
-    def _prepare_live(self, order, max_notional):
+    def _prepare_live(self, order, max_notional, market_check=None):
+        self.prepare_connections()
         for _ in range(2):
-            self.auth.validate_trade()
-            # Reads can themselves trigger re-login and clear trading access.
-            plan = self.prepare(order, max_notional=max_notional)
-            if self.auth._fresh(self.state.get("trade"), "session2"):
-                return plan
+            pending = None
+            if isinstance(market_check,_TicketMarket) and market_check.owner is self:
+                user = self._read_user()
+                if user.get("session") == market_check.session and 0<=time.monotonic()-market_check.observed<=2:
+                    if self._market_reads is None:
+                        self._market_reads=ThreadPoolExecutor(max_workers=1,thread_name_prefix="star-market-read")
+                    pending=self._market_reads.submit(self.transport.call,"quote",
+                        {"code":"us"+order.symbol,"obCount":1},user=user)
+            with self._trade_phase():
+                self._validate_trade()
+                binding = self._trade_binding()
+            prepared = None
+            if pending is not None:
+                try:
+                    quote=pending.result()
+                except BrokerError as exc:
+                    if exc.code not in USER_SESSION_ERRORS:
+                        raise
+                else:
+                    if (self.state["user"].get("session")==market_check.session and
+                            0<=time.monotonic()-market_check.observed<=2 and
+                            quote.get("quote",{}).get("mktStatus")==market_check.market.get("status")):
+                        try:
+                            plan=build_order(order,market_check.market,quote,self.account_params(),max_notional=max_notional)
+                            prepared=plan,market_check.market,quote
+                        except StaleQuoteError:
+                            pass
+            if prepared is None:
+                prepared=self._read_plan(order,max_notional)
+            with self.session_lock:
+                if (binding == self._trade_binding() and self.auth._fresh(self.state.get("user"),"session")
+                        and self.auth._fresh(self.state.get("trade"),"session2")):
+                    return (*prepared, binding)
+            market_check=None
         raise AuthenticationRequired("Session changed repeatedly while preparing; no order sent")
 
-    def cancel(self, order_id, *, journal, intent_id, live=False):
+    def prepare_connections(self):
+        if isinstance(self.transport, Transport):
+            self.transport.prepare_connections()
+
+    def prepare_cancel(self, order_id, intent_id):
+        self.prepare_connections()
+        with self._trade_phase(cancel=True):
+            self._validate_trade()
+            return _CancelAuthorization(self, order_id, intent_id, self._trade_binding(), time.monotonic())
+
+    def cancel(self, order_id, *, journal, intent_id, live=False, authorization=None):
         if not isinstance(order_id, str) or not order_id.strip():
             raise ValueError("order_id required")
         params = {**self.account_params(), "orderId": order_id}
         if not live:
             return {"dry_run": True, "operation": "cancel", "params": params}
         journal.assert_new(intent_id)
-        self.auth.validate_trade()
-        return self._write("cancel", params, journal, intent_id)
+        with self._trade_phase(cancel=True):
+            self.auth._check_gate()
+            if (isinstance(authorization, _CancelAuthorization) and authorization.owner is self
+                    and not authorization.used and authorization.ticket == order_id and authorization.intent == intent_id
+                    and self._trade_binding() == authorization.binding and 0 <= time.monotonic() - authorization.checked_at <= 2
+                    and self.auth._fresh(self.state.get("user"), "session") and self.auth._fresh(self.state.get("trade"), "session2")):
+                authorization.used = True
+            else:
+                self._validate_trade()
+            return self._write("cancel", params, journal, intent_id)
 
-    def _write(self, operation, params, journal, intent_id, refresh=None, deadline=None):
+    def _write(self, operation, params, journal, intent_id, refresh=None, deadline=None, admit=None):
+        if admit is not None:
+            admit()
         rid = journal.reserve(intent_id, operation, params)
         for attempt in range(2):
+            if attempt and admit is not None:
+                admit()
             if deadline is not None and time.time() >= deadline:
                 journal.finish(intent_id, "rejected")
                 raise ValueError("Order deadline expired before submission")

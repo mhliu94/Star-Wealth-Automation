@@ -14,11 +14,12 @@ LOG = logging.getLogger("starwealth.reporting")
 
 
 class ReportLoop:
-    def __init__(self, client, journal, reporter, enabled, *, interval=30, lookback_days=90, clock=time.time, reconcile=None, queue_rejections=None):
+    def __init__(self, client, journal, reporter, enabled, *, interval=30, lookback_days=90, clock=time.time, reconcile=None, queue_rejections=None, observe_tickets=None):
         self.client, self.journal, self.reporter, self.enabled = client, journal, reporter, enabled
         self.interval, self.lookback_days, self.clock = interval, lookback_days, clock
         self.reconcile = reconcile
         self.queue_rejections = queue_rejections
+        self.observe_tickets = observe_tickets
         self.next_refresh = 0
         self.next_account = 0
         self.next_reconcile = 0
@@ -96,6 +97,8 @@ class ReportLoop:
                 LOG.error("Order reporting read failed (%s)", type(exc).__name__)
             try:
                 self.positions.observe(observations)
+                if self.observe_tickets is not None:
+                    self.observe_tickets([{**v,"account_id":self.reporter.account_id} for v in observations])
                 if self.timer is None and self.clock() >= self.next_account:
                     self.next_account = self.clock() + self.interval
                     self._read_checkpoint()

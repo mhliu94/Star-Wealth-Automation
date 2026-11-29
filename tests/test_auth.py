@@ -6,6 +6,27 @@ from starwealth.auth import Auth
 from starwealth.errors import AuthenticationRequired, BrokerError
 
 
+@pytest.mark.parametrize("condition", ["exact","other","rotated","stale","used"])
+def test_cancel_renews_for_its_own_ticket(state, credentials, tmp_path, condition):
+    from starwealth.journal import Journal
+    from contextlib import closing
+    state["trade"] = {"session2":"old", "expire":(NOW+5000)*1000, "rndkey":"b"*32}
+    replies = [("extend_trade", {"session2":"current", "expire":(NOW+5000)*1000})]
+    if condition != "exact":
+        replies.append(("extend_trade", {"session2":"later", "expire":(NOW+5000)*1000}))
+    replies.append(("cancel", {"orderId":"chosen"}))
+    transport = Fake(replies)
+    client = Client(state, credentials, transport)
+    client.auth.clock = lambda: NOW
+    check = client.prepare_cancel("other" if condition=="other" else "chosen", "cancel-intent")
+    if condition=="stale":check.checked_at -= 5
+    if condition=="used":check.used = True
+    if condition=="rotated":state["trade"]["session2"]="replacement"
+    with closing(Journal(tmp_path/"journal.db")) as journal:
+        client.cancel("chosen",journal=journal,intent_id="cancel-intent",live=True,authorization=check)
+    assert not transport.responses
+
+
 class Fake:
     def __init__(self, responses):
         self.responses = list(responses)

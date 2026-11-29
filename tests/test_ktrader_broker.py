@@ -51,6 +51,34 @@ def journal(tmp_path):
     value.close()
 
 
+def test_ordinary_unknown_write_blocks_only_its_account_before_any_broker_call(journal, tmp_path):
+    broker = Broker()
+    adapter = BrokerAdapter(broker, journal, live=True, max_notional="1000", execution_path=tmp_path/"ioc")
+    adapter.start_ticket_lane("STAR-DONG")
+    try:
+        journal.reserve("old-uncertain", "create", {"quantity":"2"})
+        journal.finish("old-uncertain", "unknown")
+        with pytest.raises(ValueError, match="unresolved ticket"):
+            adapter.execute(command(type="LIMIT_ORDER", limit_price=10))
+        assert broker.reads == 0 and not broker.submitted
+    finally:
+        adapter.close()
+
+
+def test_second_buy_observes_first_day_order_cash_reservation(journal, tmp_path):
+    broker = Broker()
+    broker.bid_ask = lambda stock: {"currency":"USD", "singleCashPurchasingPower":"30"}
+    adapter = BrokerAdapter(broker, journal, live=True, max_notional="1000", execution_path=tmp_path/"ioc")
+    adapter.start_ticket_lane("STAR-DONG")
+    try:
+        adapter.execute(command(type="LIMIT_ORDER", limit_price=10))
+        with pytest.raises(ValueError, match="outstanding reservations"):
+            adapter.execute(command(type="LIMIT_ORDER", limit_price=10, command_id="second"))
+        assert len(broker.submitted) == 1
+    finally:
+        adapter.close()
+
+
 @pytest.mark.parametrize("status,session", [("OPEN", "regular"), ("PRE_OPEN", "extended"),
                                            ("AFTER_OPEN", "extended"), ("NIGHT", "overnight")])
 def test_limit_selects_active_session_and_preserves_price(journal, status, session):

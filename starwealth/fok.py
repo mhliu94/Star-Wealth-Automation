@@ -65,7 +65,7 @@ class FokExecutor:
     """
 
     def __init__(self, path, *, submit, detail, cancel, resolve_submit=None, resolve_cancel=None,
-                 acknowledged_ticket=None, clock=time.time, sleep=time.sleep, submission_delay_seconds=0,
+                 acknowledged_ticket=None, cancel_uncertain=None, clock=time.time, sleep=time.sleep, submission_delay_seconds=0,
                  cancel_after_seconds=1):
         import math
         if isinstance(submission_delay_seconds, bool):
@@ -77,7 +77,9 @@ class FokExecutor:
             raise ValueError("IOC cancellation interval must be finite and within 0..300 seconds")
         self.cancel_after_seconds = cancel_after_seconds
         self.acknowledged_ticket = acknowledged_ticket
-        Path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.cancel_uncertain = cancel_uncertain
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA synchronous=FULL")
@@ -116,7 +118,7 @@ class FokExecutor:
     def cancel_intent_id(identity):
         return "fok-cancel:" + hashlib.sha256(identity.encode()).hexdigest()
 
-    def execute(self, command, intent_id):
+    def execute(self, command, intent_id, *, handoff=None):
         expected = expected_order(command)
         if not isinstance(intent_id, str) or not 1 <= len(intent_id) <= 128:
             raise ValueError("A stable FOK intent ID is required")
@@ -126,6 +128,8 @@ class FokExecutor:
         if row is not None:
             if row["digest"] != digest and not same_action(row["command"], command):
                 raise ValueError("FOK intent reused with different contents")
+            if handoff is not None and row["state"] == "submitted" and row["order_id"]:
+                return handoff(intent_id,row["order_id"],expected)
             return self._resume(row, expected)
 
         # Serialize the unresolved-submission gate and new reservation together.
@@ -156,6 +160,8 @@ class FokExecutor:
         except Exception as exc:
             self._state(intent_id, "unknown_submit")
             raise OutcomeUnknown("FOK submission is uncertain; reconcile broker orders before any new FOK intent") from exc
+        if handoff is not None:
+            return handoff(intent_id,order_id,expected)
         return self._drive(intent_id, expected, fresh=True)
 
     def _resume(self, row, expected):
@@ -231,6 +237,8 @@ class FokExecutor:
                 # A timeout can occur after successful cancellation. Only
                 # read broker state from here; never send a second cancel.
                 self._state(identity, "cancel_unknown")
+                if self.cancel_uncertain is not None:
+                    self.cancel_uncertain(view["order_id"])
             else:
                 self._state(identity, "cancel_sent")
 

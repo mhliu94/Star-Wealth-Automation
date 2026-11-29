@@ -374,10 +374,17 @@ def main():
                                 order_topic=args.order_topic, delivery_timeout=3)) as reporter:
                             def enabled():
                                 row = settings.execute("SELECT enabled FROM settings WHERE account=?", (args.string_id,)).fetchone()
-                                return bool(row[0]) if row else True
+                                allowed = bool(row[0]) if row else True
+                                if not allowed or any(r["state"]=="blocked" for r in adapter.ticket_lane.pending()):
+                                    return False
+                                with closing(sqlite3.connect(execution_path.resolve().as_uri()+"?mode=ro",uri=True)) as ledger:
+                                    return (not reader.has_unresolved_write(ledger, adapter.ticket_lane)
+                                            and ledger.execute("SELECT 1 FROM fok_intents WHERE state IN ('unknown_submit','cancel_unknown','unknown') LIMIT 1").fetchone() is None)
                             yield ReportLoop(client, reader, reporter, enabled, interval=args.report_interval,
-                                queue_rejections=lambda: Inbox.queue_rejections(settings, reporter))
+                                queue_rejections=lambda: Inbox.queue_rejections(settings, reporter),
+                                observe_tickets=adapter.ticket_lane.observe)
                     adapter.recover()
+                    adapter.start_ticket_lane(args.string_id)
                     reports = BackgroundReports(open_reports, stop)
                     reports.start()
                 consumer = Consumer({**connection_settings(), "bootstrap.servers": args.bootstrap_servers,
@@ -389,7 +396,7 @@ def main():
                 consumer.subscribe([args.topic])
                 LOG.info("Listening topic=%s group=%s account=%s account_num_id=%s mode=%s",
                     args.topic, args.consumer_group_id, args.string_id, args.numerical_id, "live" if args.live else "dry-run")
-                consume(consumer, listener, stop, reports, client.session_lock,
+                consume(consumer, listener, stop, reports, None if args.live else client.session_lock,
                         adapter.recover if args.live else None, args.report_interval)
             finally:
                 if consumer is not None:

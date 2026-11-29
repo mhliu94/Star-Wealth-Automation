@@ -7,6 +7,7 @@ import time
 import uuid
 from .crypto import TemporarySession, compact, encrypt, decrypt, signature
 from .errors import BrokerError, ProtocolError
+from .prepared_https import PreparedHTTPS
 
 USER_HOST = "uapi.fosunhanig.com"
 TRADE_HOST = "tapi.fosunhanig.com"
@@ -36,6 +37,20 @@ class Transport:
         self.timeout = timeout
         self._tls = ssl.create_default_context()
         self._market = threading.local()
+        self._prepared = None
+
+    def start_preconnect(self):
+        self._prepared = PreparedHTTPS(self.timeout, self._tls)
+
+    def prepare_connections(self):
+        if self._prepared is not None:
+            self._prepared.prime(USER_HOST)
+            self._prepared.prime(TRADE_HOST)
+
+    def close_preconnect(self):
+        if self._prepared is not None:
+            self._prepared.close()
+            self._prepared = None
 
     @latency.timed("broker_request", "call", arg=1)
     def call(self, operation, params, user=None, trade=None, request_id=None):
@@ -125,7 +140,11 @@ class Transport:
                 # A peer can close an idle keep-alive. Only these idempotent
                 # market reads get one attempt on a new socket.
                 pass
-        connection = http.client.HTTPSConnection(host, timeout=self.timeout, context=self._tls)
+        if self._prepared is not None and (host, path) in (
+                OPERATIONS["extend_trade"][:2], OPERATIONS["create"][:2], OPERATIONS["cancel"][:2]):
+            connection = self._prepared.take(host, self.timeout)
+        else:
+            connection = http.client.HTTPSConnection(host, timeout=self.timeout, context=self._tls)
         return self._exchange(connection, path, headers, body, method, reusable)
 
     def _exchange(self, connection, path, headers, body, method, reusable):
