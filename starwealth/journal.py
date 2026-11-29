@@ -48,11 +48,15 @@ class Journal:
             self.db.execute("INSERT OR IGNORE INTO command_metadata VALUES (?,?,?)", (intent, command_id, client_order_id))
 
     def acknowledged_order(self, intent):
+        ticket = self.acknowledged_ticket(intent)
+        return ticket[0] if ticket else None
+
+    def acknowledged_ticket(self, intent):
         import json
-        row = self.db.execute("SELECT result FROM intents WHERE intent=? AND operation='create' AND state='acknowledged'", (intent,)).fetchone()
+        row = self.db.execute("SELECT result,updated FROM intents WHERE intent=? AND operation='create' AND state='acknowledged'", (intent,)).fetchone()
         result = json.loads(row[0]) if row and row[0] else {}
         value = result.get("orderId") if isinstance(result, dict) else None
-        return str(value) if value is not None else None
+        return (str(value), row[1]) if value is not None else None
 
     def order_correlations(self):
         import json

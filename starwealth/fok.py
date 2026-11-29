@@ -64,13 +64,19 @@ class FokExecutor:
     was never reserved; ``True`` or ``None`` preserves the no-resend marker.
     """
 
-    def __init__(self, path, *, submit, detail, cancel, resolve_submit=None, resolve_cancel=None, clock=time.time, sleep=time.sleep, submission_delay_seconds=0):
+    def __init__(self, path, *, submit, detail, cancel, resolve_submit=None, resolve_cancel=None,
+                 acknowledged_ticket=None, clock=time.time, sleep=time.sleep, submission_delay_seconds=0,
+                 cancel_after_seconds=1):
         import math
         if isinstance(submission_delay_seconds, bool):
             raise ValueError("Submission delay must be finite and within 0..300 seconds")
         self.submission_delay_seconds=float(submission_delay_seconds)
         if not math.isfinite(self.submission_delay_seconds) or not 0 <= self.submission_delay_seconds <= 300:
             raise ValueError("Submission delay must be finite and within 0..300 seconds")
+        if isinstance(cancel_after_seconds, bool) or not math.isfinite(cancel_after_seconds) or not 0 <= cancel_after_seconds <= 300:
+            raise ValueError("IOC cancellation interval must be finite and within 0..300 seconds")
+        self.cancel_after_seconds = cancel_after_seconds
+        self.acknowledged_ticket = acknowledged_ticket
         Path(path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
@@ -79,6 +85,9 @@ class FokExecutor:
             intent_id TEXT PRIMARY KEY, digest TEXT NOT NULL, command TEXT NOT NULL,
             order_id TEXT, state TEXT NOT NULL, cancel_started INTEGER NOT NULL DEFAULT 0,
             filled TEXT NOT NULL DEFAULT '0', status TEXT, updated REAL NOT NULL)""")
+        self.db.execute("BEGIN IMMEDIATE")
+        if "cancel_due" not in {r[1] for r in self.db.execute("PRAGMA table_info(fok_intents)")}:
+            self.db.execute("ALTER TABLE fok_intents ADD COLUMN cancel_due REAL")
         self.db.commit()
         self.submit, self.detail, self.cancel = submit, detail, cancel
         self.resolve_submit = resolve_submit
@@ -90,6 +99,14 @@ class FokExecutor:
 
     def _row(self, identity):
         return self.db.execute("SELECT * FROM fok_intents WHERE intent_id=?", (identity,)).fetchone()
+
+    def _deadline(self, identity, order_id, fallback):
+        ticket = self.acknowledged_ticket(identity) if self.acknowledged_ticket else None
+        if ticket is not None:
+            if ticket[0] != order_id:
+                raise OutcomeUnknown("Submission journal identifies a different order")
+            fallback = min(fallback, ticket[1])
+        return fallback + self.cancel_after_seconds
 
     def _state(self, identity, state):
         with self.db:
@@ -129,9 +146,11 @@ class FokExecutor:
             order_id = self.submit(command, intent_id)
             if not isinstance(order_id, str) or not order_id.strip():
                 raise ValueError("Submission returned no broker order ID")
+            known_at = self.clock()
+            due = self._deadline(intent_id, order_id, known_at)
             with self.db:
-                self.db.execute("UPDATE fok_intents SET order_id=?,state='submitted',updated=? WHERE intent_id=?",
-                                (order_id, self.clock(), intent_id))
+                self.db.execute("UPDATE fok_intents SET order_id=?,cancel_due=?,state='submitted',updated=? WHERE intent_id=?",
+                                (order_id, due, known_at, intent_id))
         except SubmissionRejected:
             return self._reject_submission(intent_id)
         except Exception as exc:
@@ -217,6 +236,13 @@ class FokExecutor:
 
     def _drive(self, identity, expected, *, fresh):
         try:
+            stored = self._row(identity)
+            due = stored["cancel_due"]
+            if due is None:
+                due = self._deadline(identity, stored["order_id"], stored["updated"])
+                with self.db:
+                    self.db.execute("UPDATE fok_intents SET cancel_due=? WHERE intent_id=?", (due, identity))
+            started = self.clock()
             view = self._observe(identity, expected)
             result = self._terminal(identity, view)
             if result is not None:
@@ -229,12 +255,19 @@ class FokExecutor:
                     with self.db:
                         self.db.execute("UPDATE fok_intents SET cancel_started=0,state='submitted',updated=? WHERE intent_id=?",
                                         (self.clock(), identity))
-            if fresh:
-                self.sleep(2)
+            observed = self.clock()
+            remaining = due - observed
+            # Fit the final check into the interval when there is time for it.
+            read_seconds = max(0, observed - started)
+            if remaining > read_seconds and not stored["cancel_started"]:
+                self.sleep(remaining - read_seconds)
                 view = self._observe(identity, expected)
                 result = self._terminal(identity, view)
                 if result is not None:
                     return result
+            remaining = due - self.clock()
+            if remaining > 0 and not stored["cancel_started"]:
+                self.sleep(remaining)
             self._maybe_cancel(identity, expected, view)
             for pause in (0, 1, 1, 2):
                 if pause:
@@ -294,5 +327,9 @@ class FokExecutor:
             self.db.rollback()
             # _observe commits only after all attributes have passed.
             raise OutcomeUnknown("Reconciled broker order could not be verified") from exc
-        self._state(intent_id, "submitted")
+        known_at = self.clock()
+        due = self._deadline(intent_id, order_id, known_at)
+        with self.db:
+            self.db.execute("UPDATE fok_intents SET state='submitted',cancel_due=?,updated=? WHERE intent_id=?",
+                            (due, known_at, intent_id))
         return self._drive(intent_id, expected, fresh=False)

@@ -69,11 +69,11 @@ def test_immediate_fill_never_cancels_and_replay_never_resubmits(tmp_path):
     executor.close()
 
 
-def test_fill_during_two_second_wait_never_cancels(tmp_path):
+def test_fill_during_one_second_wait_never_cancels(tmp_path):
     broker = Broker([view(), view("FILLED", "10")])
     executor = broker.executor(tmp_path / "fok.db")
     assert executor.execute(COMMAND, "intent")["status"] == "FILLED"
-    assert actions(broker, "sleep") == [("sleep", 2)]
+    assert actions(broker, "sleep") == [("sleep", 1)]
     assert not actions(broker, "cancel")
     executor.close()
 
@@ -84,7 +84,7 @@ def test_partial_fill_cancels_remainder_and_waits_for_confirmation(tmp_path):
     executor = broker.executor(tmp_path / "fok.db")
     assert executor.execute(COMMAND, "intent")["status"] == "CANCELED"
     assert actions(broker, "cancel") == [("cancel", "broker-1", executor.cancel_intent_id("intent"))]
-    assert actions(broker, "sleep") == [("sleep", 2), ("sleep", 1)]
+    assert actions(broker, "sleep") == [("sleep", 1), ("sleep", 1)]
     executor.close()
 
 
@@ -120,7 +120,7 @@ def test_unknown_cancellation_stays_unknown_and_never_retries_after_restart(tmp_
     executor = broker.executor(path)
     with pytest.raises(OutcomeUnknown):
         executor.execute(COMMAND, "intent")
-    assert actions(broker, "sleep") == [("sleep", 2), ("sleep", 1), ("sleep", 1), ("sleep", 2)]
+    assert actions(broker, "sleep") == [("sleep", 1), ("sleep", 1), ("sleep", 1), ("sleep", 2)]
     assert executor.pending()[0]["cancel_started"] is True
     executor.close()
     executor = broker.executor(path)
@@ -250,7 +250,7 @@ def test_recovery_known_id_can_send_first_cancel(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         executor.execute(COMMAND, "intent")
     executor.close()
-    broker.views = [view(), view("CANCELED")]
+    broker.views = [view(), view(), view("CANCELED")]
     executor = broker.executor(path)
     assert executor.recover_pending()[0]["status"] == "CANCELED"
     assert len(actions(broker, "submit")) == 1
@@ -333,8 +333,8 @@ def test_newly_cancelable_order_is_cancelled_during_polling_without_extra_wait(t
     executor = broker.executor(tmp_path / "fok.db")
     assert executor.execute(COMMAND, "intent")["status"] == "CANCELED"
     assert len(actions(broker, "cancel")) == 1
-    assert actions(broker, "sleep") == [("sleep", 2), ("sleep", 1)]
-    assert broker.events.index(actions(broker, "cancel")[0]) > broker.events.index(("sleep", 2))
+    assert actions(broker, "sleep") == [("sleep", 1), ("sleep", 1)]
+    assert broker.events.index(actions(broker, "cancel")[0]) > broker.events.index(("sleep", 1))
     executor.close()
 
 

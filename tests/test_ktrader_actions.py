@@ -95,6 +95,13 @@ def test_three_fok_forms_cancel_only_exact_unfilled_remainder(tmp_path, journal,
     broker = Broker([[unrelated, partial], [unrelated, partial], [unrelated, canceled]])
     sleeps = []
     adapter = BrokerAdapter(broker, journal, live=True, execution_path=tmp_path / "fok.sqlite3", sleep=sleeps.append)
+    # Advance the same clock used by the durable execution deadline.
+    now = [0.0]
+    adapter.fok.clock = lambda: now[0]
+    def sleep(seconds):
+        now[0] += seconds
+        sleeps.append(seconds)
+    adapter.fok.sleep = sleep
     action = command(**selector)
     try:
         result = adapter.execute(action)
@@ -102,7 +109,7 @@ def test_three_fok_forms_cancel_only_exact_unfilled_remainder(tmp_path, journal,
         assert [call[1] for call in calls(broker, "cancel")] == ["new-order"]
         assert calls(broker, "cancel")[0][2] == FokExecutor.cancel_intent_id(intent_id(action))
         assert len(calls(broker, "submit")) == 1
-        assert sleeps == [2]
+        assert sleeps == [1]
         assert adapter.execute(action) == result
         assert len(calls(broker, "submit")) == 1
         assert len(calls(broker, "cancel")) == 1

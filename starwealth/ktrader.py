@@ -304,6 +304,8 @@ def parser():
     p.add_argument("--max-command-age", type=positive_seconds, default=300)
     p.add_argument("--fok-submission-delay-seconds", type=nonnegative_seconds,
                    default=os.environ.get("STARWEALTH_FOK_SUBMISSION_DELAY_SECONDS", "0"))
+    p.add_argument("--ioc-cancel-after-seconds", type=nonnegative_seconds,
+                   default=os.environ.get("STARWEALTH_IOC_CANCEL_AFTER_SECONDS", "1"))
     p.add_argument("--max-notional", help="Optional maximum USD notional per order; market orders use a quote estimate")
     p.add_argument("--account-topic", default="account-details")
     p.add_argument("--order-topic", default="order-status")
@@ -355,7 +357,8 @@ def main():
                 execution_path = args.inbox.with_name(args.inbox.stem + "-execution.sqlite3")
                 adapter = BrokerAdapter(client, journal, live=args.live, max_notional=args.max_notional,
                     execution_path=execution_path, stop_requested=stop.is_set,
-                    fok_submission_delay_seconds=args.fok_submission_delay_seconds)
+                    fok_submission_delay_seconds=args.fok_submission_delay_seconds,
+                    ioc_cancel_after_seconds=args.ioc_cancel_after_seconds)
                 listener = Listener(adapter, inbox, string_id=args.string_id, numerical_id=args.numerical_id, max_age=args.max_command_age)
                 reports = None
                 if args.live:
