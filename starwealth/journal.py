@@ -132,7 +132,9 @@ class Journal:
         if code not in USER_SESSION_ERRORS | TRADE_SESSION_ERRORS:
             raise ValueError("Retry requires an explicit authentication rejection")
         prior = self.get(intent)
-        if not prior or prior["state"] != "pending" or len(prior["attempts"]) != 1:
+        if not prior or prior["operation"] != "cancel":
+            raise DuplicateIntent("Order placements cannot be retried")
+        if prior["state"] != "pending" or len(prior["attempts"]) != 1:
             raise DuplicateIntent("Authentication retry already used")
         rid = uuid.uuid4().hex
         with self.db:

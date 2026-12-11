@@ -420,3 +420,40 @@ def test_report_io_cannot_block_command_pickup_or_execution(inbox):
     finally:
         release.set()
         reports.close()
+
+@pytest.mark.parametrize("state", ["rejected", "unknown", "acknowledged", "pending"])
+def test_interrupted_submission_only_reports_confirmed_rejection(tmp_path, state):
+    from starwealth.journal import Journal
+    from starwealth.ktrader_broker import intent_id
+
+    child = command(type="LIMIT_ORDER_IOC", limit_price=12.5, qty_shares=42)
+    journal = Journal(tmp_path / "journal.db")
+    inbox = Inbox(tmp_path / "inbox.db")
+    adapter = Adapter()
+    adapter.live, adapter.journal = True, journal
+    key = intent_id(child)
+    try:
+        listener(inbox, adapter).accept(child)
+        inbox.finish(child, "running")
+        journal.reserve(key, "create", {})
+        if state != "pending":
+            journal.finish(key, state, broker_code=100032 if state == "rejected" else None)
+        inbox.close()
+        inbox = Inbox(tmp_path / "inbox.db")
+        worker = listener(inbox, adapter)
+        worker.recover_rejections()
+        worker.recover_rejections()
+        assert worker.accept(child) == "duplicate"
+        assert not worker.execute_due() and not adapter.calls
+        rows = inbox.db.execute("SELECT snapshot FROM child_rejections").fetchall()
+        if state == "rejected":
+            assert len(rows) == 1
+            report = json.loads(rows[0][0])
+            assert report["command_id"] == child["command_id"]
+            assert report["status"] == "REJECTED" and report["filled_quantity"] == 0
+            assert "100032" in report["message"]
+        else:
+            assert not rows
+    finally:
+        inbox.close()
+        journal.close()

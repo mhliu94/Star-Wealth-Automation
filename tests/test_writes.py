@@ -47,25 +47,48 @@ def test_smart_deadline_expiring_before_write_is_definitively_rejected(tmp_path,
         journal.close()
 
 
-def test_auth_rejection_refreshes_then_retries_once(tmp_path,state):
-    class Transport:
-        calls=[]
-        def call(self, op, params, **kwargs):
-            self.calls.append(dict(params))
-            if len(self.calls)==1: raise BrokerError(100032)
-            return {"orderId":"accepted"}
-    transport=Transport();state["trade"]={}
-    client=Client(state,transport=transport)
-    steps=[]
-    client.auth.unlock=lambda: steps.append("unlock")
-    client.auth.validate_trade=lambda: steps.append("validate")
-    journal=Journal(tmp_path/"journal.db")
+@pytest.mark.parametrize("code", [100008, 100032, 210001])
+def test_rejected_placement_is_final_even_after_restart(tmp_path, state, code):
+    from unittest.mock import Mock
+    transport = Mock()
+    transport.call.side_effect = BrokerError(code)
+    state["trade"] = {}
+    client = Client(state, transport=transport)
+    path = tmp_path / "journal.db"
+    journal = Journal(path)
     try:
-        reply=client._write("create",{"price":"10"},journal,"one",refresh=lambda:{"price":"11"})
-        assert reply["orderId"]=="accepted"
-        assert transport.calls==[{"price":"10"},{"price":"11"}]
-        assert steps==["unlock","validate"]
-    finally:journal.close()
+        with pytest.raises(BrokerError):
+            client._write("create", {"price": "10"}, journal, "one")
+    finally:
+        journal.close()
+    journal = Journal(path)
+    try:
+        prior = journal.get("one")
+        assert prior["state"] == "rejected" and prior["broker_code"] == code
+        assert len(prior["attempts"]) == 1
+        with pytest.raises(DuplicateIntent):
+            client._write("create", {"price": "10"}, journal, "one")
+        transport.call.assert_called_once()
+    finally:
+        journal.close()
+
+
+def test_exact_cancellation_retains_its_auth_recovery(tmp_path, state):
+    from unittest.mock import Mock
+    transport = Mock()
+    transport.call.side_effect = [BrokerError(100032), {"orderId": "accepted"}]
+    state["trade"] = {}
+    client = Client(state, transport=transport)
+    client.auth.unlock = Mock()
+    client.auth.validate_trade = Mock()
+    journal = Journal(tmp_path / "journal.db")
+    try:
+        result = client._write("cancel", {"orderId": "accepted"}, journal, "withdraw")
+        assert result["orderId"] == "accepted"
+        assert transport.call.call_count == 2
+        client.auth.unlock.assert_called_once()
+    finally:
+        journal.close()
 
 
 def test_rejection_is_not_treated_as_auth_failure(tmp_path,state):

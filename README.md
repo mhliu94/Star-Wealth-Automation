@@ -103,7 +103,7 @@ A stale book triggers at most three read-only snapshot attempts, with 0.4 second
 
 ## Order outcomes and duplicate prevention
 
-Every live mutation reserves its intent in a durable SQLite journal before sending. Reusing an intent is blocked, including after a restart. Only an explicit authentication rejection permits one recovery/retry; the request and quote/session checks are rebuilt after recovery. A timeout, disconnect, malformed reply, or uncertain acknowledgement is never automatically resent.
+Every live mutation reserves its intent in a durable SQLite journal before sending. Reusing an intent is blocked, including after a restart. A rejected placement is final for its command ID, including an authentication refusal. The listener reports the refusal through the durable order-status outbox. Only cancellation of an existing order can retry once after explicit authentication rejection. A timeout, disconnect, malformed reply, or uncertain acknowledgement is never automatically resent.
 
 Inspect outcomes with:
 

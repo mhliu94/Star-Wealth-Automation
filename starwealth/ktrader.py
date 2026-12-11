@@ -152,13 +152,32 @@ class Listener:
         self.string_id, self.numerical_id = string_id, numerical_id
         self.max_age, self.clock = max_age, clock
 
+    def recover_rejections(self):
+        # The broker journal can commit a refusal just before the process
+        # stops, leaving the inbox with an interrupted command.
+        rows = self.inbox.db.execute(
+            "SELECT payload FROM commands WHERE account=? AND state='unknown'",
+            (self.string_id,)).fetchall()
+        for payload, in rows:
+            command = json.loads(payload)
+            if command.get("type") not in SUBMISSIONS:
+                continue
+            prior = self.adapter.journal.get(intent_id(command))
+            if not prior or prior["operation"] != "create" or prior["state"] != "rejected":
+                continue
+            snapshot = self.rejection(command, "Recorded order rejection before acknowledgement")
+            if snapshot is not None:
+                self.inbox.finish(command, "rejected", rejection=snapshot)
+
     def rejection(self, command, reason):
         if command.get("type") not in SUBMISSIONS or not self.adapter.live:
             return None
         # An accepted, pending or ambiguous write must be resolved by broker evidence.
         prior = self.adapter.journal.get(intent_id(command))
-        if prior and prior["state"] != "rejected":
+        if prior and (prior["state"] != "rejected" or prior["operation"] != "create" or prior["result"]):
             return None
+        if prior and prior["broker_code"] is not None:
+            reason = f"StarWealth rejected the order (code {prior['broker_code']})"
         cid = command["command_id"]
         digest = hashlib.sha256((self.string_id + "\0" + cid).encode()).hexdigest()
         observed = max(self.clock(), timestamp(command["ts"]))
@@ -384,6 +403,7 @@ def main():
                                 queue_rejections=lambda: Inbox.queue_rejections(settings, reporter),
                                 observe_tickets=adapter.ticket_lane.observe)
                     adapter.recover()
+                    listener.recover_rejections()
                     adapter.start_ticket_lane(args.string_id)
                     reports = BackgroundReports(open_reports, stop)
                     reports.start()

@@ -278,8 +278,7 @@ class Client:
                 plan = build_order(order,market,quote,self.account_params(),max_notional=max_notional)
             except StaleQuoteError:
                 plan,market,quote = self._read_plan(order,max_notional)
-            return self._write("create", plan["params"], journal, intent_id, admit=admit,
-                refresh=lambda: self._prepare_live(order, max_notional)[0]["params"], deadline=deadline)
+            return self._write("create", plan["params"], journal, intent_id, admit=admit, deadline=deadline)
 
     def _prepare_live(self, order, max_notional, market_check=None):
         self.prepare_connections()
@@ -348,13 +347,11 @@ class Client:
                 self._validate_trade()
             return self._write("cancel", params, journal, intent_id)
 
-    def _write(self, operation, params, journal, intent_id, refresh=None, deadline=None, admit=None):
+    def _write(self, operation, params, journal, intent_id, deadline=None, admit=None):
         if admit is not None:
             admit()
         rid = journal.reserve(intent_id, operation, params)
         for attempt in range(2):
-            if attempt and admit is not None:
-                admit()
             if deadline is not None and time.time() >= deadline:
                 journal.finish(intent_id, "rejected")
                 raise ValueError("Order deadline expired before submission")
@@ -362,14 +359,14 @@ class Client:
                 result = self.transport.call(operation, params, user=self.state["user"],
                                              trade=self.state["trade"], request_id=rid)
             except BrokerError as exc:
-                if not attempt and exc.code in USER_SESSION_ERRORS | TRADE_SESSION_ERRORS:
+                # A refused placement is final. Only a cancellation of an
+                # existing ticket can be retried after a session denial.
+                if operation == "cancel" and not attempt and exc.code in USER_SESSION_ERRORS | TRADE_SESSION_ERRORS:
                     try:
                         if exc.code in USER_SESSION_ERRORS:
                             self.auth.login()
                         self.auth.unlock()
                         self.auth.validate_trade()
-                        if refresh:
-                            params = refresh()
                         rid = journal.retry_authenticated(intent_id, params, exc.code)
                     except Exception:
                         journal.finish(intent_id, "rejected", broker_code=exc.code)
