@@ -38,6 +38,10 @@ def decimal(value):
 def expected_order(command):
     if not isinstance(command, dict) or command.get("type") != "LIMIT_ORDER_FOK":
         raise ValueError("Synthetic FOK requires LIMIT_ORDER_FOK")
+    if "ioc_cancel_after_ms" in command:
+        delay = command["ioc_cancel_after_ms"]
+        if type(delay) is not int or not 0 <= delay <= 300_000:
+            raise ValueError("IOC cancellation delay must be an integer from 0 to 300000 ms")
     stock = command.get("symbol")
     if not isinstance(stock, str):
         raise ValueError("Invalid FOK symbol")
@@ -108,7 +112,11 @@ class FokExecutor:
             if ticket[0] != order_id:
                 raise OutcomeUnknown("Submission journal identifies a different order")
             fallback = min(fallback, ticket[1])
-        return fallback + self.cancel_after_seconds
+        # Recover the ticket-specific interval even if the submit reply was lost.
+        command = json.loads(self._row(identity)["command"])
+        delay = command.get("ioc_cancel_after_ms")
+        seconds = self.cancel_after_seconds if delay is None else delay / 1000
+        return fallback + seconds
 
     def _state(self, identity, state):
         with self.db:

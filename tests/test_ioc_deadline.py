@@ -32,3 +32,25 @@ def test_new_operator_ticket_uses_first_verified_time(tmp_path):
     assert executor._row("intent")["cancel_due"] == 151
     assert actions(broker, "sleep") == [("sleep", 1)]
     executor.close()
+
+
+@pytest.mark.parametrize("delay", [0, 4000, 4937, 6000])
+def test_cancel_interval_is_bound_to_the_verified_order(tmp_path, delay):
+    broker = Broker([view(), view(), view("CANCELED")])
+    path = tmp_path / "fok.db"
+    executor = broker.executor(path)
+    command = dict(COMMAND, ioc_cancel_after_ms=delay)
+    try:
+        executor.execute(command, "intent", handoff=lambda *args: None)
+    finally:
+        executor.close()
+    restored = broker.executor(path, cancel_after_seconds=10)
+    try:
+        assert restored._row("intent")["cancel_due"] == pytest.approx(100 + delay / 1000)
+        restored.recover_pending()
+        assert len(actions(broker, "cancel")) == 1
+        cancel_index = broker.events.index(actions(broker, "cancel")[0])
+        pre_cancel = broker.events[:cancel_index]
+        assert sum(event[1] for event in pre_cancel if event[0] == "sleep") == pytest.approx(delay / 1000)
+    finally:
+        restored.close()

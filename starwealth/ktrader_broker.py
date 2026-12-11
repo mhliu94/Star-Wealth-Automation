@@ -273,6 +273,8 @@ class BrokerAdapter:
         is_timed_cancel = command.get("type") in {"LIMIT_ORDER_IOC", "LIMIT_ORDER_FOK"} or (
             command.get("type") == "LIMIT_ORDER" and
             (command.get("time_in_force") in ("IOC", "FOK") or command.get("cancel_unfilled") is True))
+        if "ioc_cancel_after_ms" in command and not is_timed_cancel:
+            raise ValueError("A cancellation delay requires an IOC order")
         lane = getattr(self,"ticket_lane",None)
         def unsafe_pending():
             return self.fok and any(not lane or not lane.owns(row["intent_id"]) for row in self.fok.pending())
