@@ -53,6 +53,14 @@ def recorded_state(inbox, cid="command-1"):
     return row[0] if row else None
 
 
+def test_status_read_never_becomes_a_placement_or_a_refusal(inbox):
+    worker = listener(inbox)
+    assert worker.accept(command(type="REPLAY_ORDER_STATUS")) == "ignored"
+    assert recorded_state(inbox) is None
+    assert not worker.execute_due()
+    assert worker.adapter.calls == []
+
+
 @pytest.mark.parametrize("cause", ["validation", "disabled", "stale", "uncertain", "pending"])
 def test_live_child_rejection_delivery_survives_restart_and_never_guesses(tmp_path, cause):
     from unittest.mock import Mock

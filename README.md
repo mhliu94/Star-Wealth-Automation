@@ -149,3 +149,18 @@ python -m pytest tests -q
 Not implemented: options, fractional shares, HK orders, amendments, exchange-native IOC/FOK, all-session account routing, strategy scheduling, or automatic completion of new MFA challenges. App/server protocol or entitlement changes may require an update. No code can promise acceptance or fills through outages, account restrictions, competing logins, or changing market conditions.
 
 KTrader and Nextgen use `LIMIT_ORDER_IOC` with `time_in_force: IOC` for a limit followed by cancellation of its remaining shares. The default deadline is one second from the first verified ticket, including a later operator link. The submission journal preserves the original timestamp across restart. Partial fills count. The listener also accepts the previous `LIMIT_ORDER_FOK` spelling for retained commands.
+
+## Nextgen status recovery
+
+The Kafka listener handles `REPLAY_ORDER_STATUS` separately from trading commands.
+Supply `account_id`, the original `target_command_id`, an offset-aware `ts` and optionally
+the exact `target_order_id`. The worker returns only an already acknowledged, uniquely
+correlated `order-status` snapshot with its original key, sequence and timestamps.
+It accepts requests up to 60 seconds old with five seconds of clock tolerance into the future.
+Only one lookup runs at once, with at most one start per second. A miss stays unresolved.
+No placement, cancellation or broker API call is made by the replay handler.
+
+A status-only update preserves the existing command binding. A delayed working observation
+cannot reopen a confirmed terminal. A passive IOC prepares its single-use authorization
+near the original cancellation deadline. Two consecutive session rotations permit a final
+serialized validation and quote read before any placement. An uncertain write is never retried.

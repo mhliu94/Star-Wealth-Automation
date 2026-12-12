@@ -41,6 +41,33 @@ class Fake:
         return response
 
 
+@pytest.mark.parametrize("unstable", [False, True])
+def test_rotating_trade_key_gets_one_serialized_read_before_any_write(state, credentials, unstable):
+    from unittest.mock import Mock
+    state["trade"] = {"session2":"old", "expire":(NOW+5000)*1000, "rndkey":"b"*32}
+    client = Client(state, credentials, Fake([]))
+    client.auth.clock = lambda: NOW
+    client._validate_trade = Mock()
+    calls = []
+
+    def read(*_):
+        calls.append(client._trade_owner)
+        if len(calls) < 3 or unstable:
+            state["trade"]["session2"] += "x"
+        return {"checked":True}, {}, {}
+
+    client._read_plan = read
+    if unstable:
+        with pytest.raises(AuthenticationRequired, match="Session changed"):
+            client._prepare_live(None, 100)
+    else:
+        assert client._prepare_live(None, 100)[-1] == client._trade_binding()
+    assert calls[:2] == [None, None]
+    assert len(calls) == 3 and calls[2] is not None
+    assert client._validate_trade.call_count == 3
+    assert not client.transport.calls
+
+
 def login_sequence(state):
     return [("lookup", {"uin": 123, "salt": "login-salt"}),
             ("login", {"uin": 123, "session": "NEW", "expire": (NOW + 5000) * 1000}),

@@ -151,6 +151,7 @@ class Listener:
         self.adapter, self.inbox = adapter, inbox
         self.string_id, self.numerical_id = string_id, numerical_id
         self.max_age, self.clock = max_age, clock
+        self.replay = None
 
     def recover_rejections(self):
         # The broker journal can commit a refusal just before the process
@@ -202,6 +203,10 @@ class Listener:
             return None
 
     def accept(self, command):
+        if command.get("type") == "REPLAY_ORDER_STATUS":
+            if self.replay is not None:
+                self.replay.accept(command)
+            return "ignored"
         if command.get("account_id") != self.string_id:
             return "ignored"
         if "account_num_id" in command and (type(command["account_num_id"]) is not int or command["account_num_id"] != self.numerical_id):
@@ -367,7 +372,7 @@ def main():
                     "mode": "live" if args.live else "dry-run", "network_connections": 0}))
                 return 0
             from confluent_kafka import Consumer, Producer
-            from .reporting import Reporter
+            from .reporting import Reporter, status_replay
             from .report_loop import ReportLoop, BackgroundReports
             journal, inbox, consumer, adapter, reports = None, None, None, None, None
             try:
@@ -406,6 +411,8 @@ def main():
                     listener.recover_rejections()
                     adapter.start_ticket_lane(args.string_id)
                     reports = BackgroundReports(open_reports, stop)
+                    listener.replay = status_replay(args.inbox.with_name("ktrader-reports.sqlite3"),
+                                                    args.string_id, args.numerical_id, producer, args.order_topic)
                     reports.start()
                 consumer = Consumer({**connection_settings(), "bootstrap.servers": args.bootstrap_servers,
                     "group.id": args.consumer_group_id,
@@ -422,6 +429,7 @@ def main():
                 if consumer is not None:
                     consumer.close()
                 if reports is not None:
+                    listener.replay.close()
                     reports.close()
                 if adapter is not None:
                     adapter.close()

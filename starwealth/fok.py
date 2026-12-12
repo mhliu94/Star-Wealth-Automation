@@ -70,7 +70,7 @@ class FokExecutor:
 
     def __init__(self, path, *, submit, detail, cancel, resolve_submit=None, resolve_cancel=None,
                  acknowledged_ticket=None, cancel_uncertain=None, clock=time.time, sleep=time.sleep, submission_delay_seconds=0,
-                 cancel_after_seconds=1):
+                 cancel_after_seconds=1, prepare_cancel=None):
         import math
         if isinstance(submission_delay_seconds, bool):
             raise ValueError("Submission delay must be finite and within 0..300 seconds")
@@ -80,6 +80,7 @@ class FokExecutor:
         if isinstance(cancel_after_seconds, bool) or not math.isfinite(cancel_after_seconds) or not 0 <= cancel_after_seconds <= 300:
             raise ValueError("IOC cancellation interval must be finite and within 0..300 seconds")
         self.cancel_after_seconds = cancel_after_seconds
+        self.prepare_cancel = prepare_cancel
         self.acknowledged_ticket = acknowledged_ticket
         self.cancel_uncertain = cancel_uncertain
         self.path = Path(path)
@@ -259,6 +260,10 @@ class FokExecutor:
                 with self.db:
                     self.db.execute("UPDATE fok_intents SET cancel_due=? WHERE intent_id=?", (due, identity))
             started = self.clock()
+            prepare = self.prepare_cancel if not stored["cancel_started"] else None
+            if prepare and due - started <= 1:
+                prepare(stored["order_id"], self.cancel_intent_id(identity))
+                prepare = None
             view = self._observe(identity, expected)
             result = self._terminal(identity, view)
             if result is not None:
@@ -275,6 +280,15 @@ class FokExecutor:
             remaining = due - observed
             # Fit the final check into the interval when there is time for it.
             read_seconds = max(0, observed - started)
+            if prepare:
+                # A ticket authorization expires after two seconds. Overlap
+                # preparation with the last second and the final detail read,
+                # never the entire passive hold. The persisted due time wins.
+                advance = remaining - max(1, read_seconds)
+                if advance > 0:
+                    self.sleep(advance)
+                prepare(stored["order_id"], self.cancel_intent_id(identity))
+                remaining = due - self.clock()
             if remaining > read_seconds and not stored["cancel_started"]:
                 self.sleep(remaining - read_seconds)
                 view = self._observe(identity, expected)

@@ -156,6 +156,11 @@ class BrokerAdapter:
         def never_submit(*args):
             raise OutcomeUnknown("A ticket follow-up cannot submit an order")
         authorization = None
+        def prepare(oid, cid):
+            nonlocal authorization
+            reads = resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="star-cancel-auth"))
+            authorization = reads.submit(self.client.prepare_cancel, oid, cid)
+
         def cancel(oid, cid):
             kwargs = {"authorization": authorization.result()} if authorization is not None else {}
             return self.client.cancel(oid, journal=journal, intent_id=cid, live=True, **kwargs)
@@ -164,14 +169,11 @@ class BrokerAdapter:
                 cancel=cancel,
                 resolve_cancel=lambda cid:journal.get(cid) is not None, acknowledged_ticket=journal.acknowledged_ticket,
                 cancel_uncertain=self.ticket_lane.block_ticket,clock=self.fok.clock,sleep=self.fok.sleep,
-                cancel_after_seconds=self.fok.cancel_after_seconds)) as executor:
+                cancel_after_seconds=self.fok.cancel_after_seconds,
+                prepare_cancel=prepare if callable(getattr(type(self.client), "prepare_cancel", None)) else None)) as executor:
             row = executor._row(key)
             if not row or not row["order_id"]:
                 raise OutcomeUnknown("Missing exact StarWealth follow-up ticket")
-            if (not row["cancel_started"] and row["state"] == "submitted"
-                    and callable(getattr(type(self.client), "prepare_cancel", None))):
-                reads = resources.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="star-cancel-auth"))
-                authorization = reads.submit(self.client.prepare_cancel, row["order_id"], executor.cancel_intent_id(key))
             executor.execute(json.loads(row["command"]),key)
             row = executor._row(key)
             if row["state"] != "confirmed":

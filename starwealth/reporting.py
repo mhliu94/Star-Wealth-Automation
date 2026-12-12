@@ -1,6 +1,7 @@
 """KTrader snapshots with a durable outbox; this module never submits trades."""
 from starwealth import latency
 from datetime import datetime, timezone
+from contextlib import closing
 import json
 import math
 from pathlib import Path
@@ -100,6 +101,33 @@ class ReportingError(RuntimeError):
     """One or more snapshots remain pending for an identical retry."""
 
 
+def status_replay(path, account_id, account_num_id, producer, order_topic):
+    from .status_replay import StatusReplay
+
+    def lookup(command, ticket):
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute("""SELECT order_id,payload FROM report_orders
+                WHERE json_valid(payload) AND account=? AND json_extract(payload,'$.command_id')=? LIMIT 2""",
+                (account_id, command)).fetchall()
+            if len(rows) != 1 or (ticket and rows[0][0] != ticket):
+                return None
+            identifier, raw = rows[0]
+            key = json.dumps([account_id, identifier], separators=(",", ":"))
+            if db.execute("SELECT 1 FROM report_outbox WHERE account=? AND topic=? AND message_key=?",
+                          (account_id, order_topic, key)).fetchone():
+                return None
+            event = json.loads(raw)
+            if event["order_id"] == identifier and event.get("account_num_id") == account_num_id:
+                return event
+
+    def send(event):
+        key = json.dumps([account_id, event["order_id"]], separators=(",", ":"))
+        producer.produce(order_topic, key=key.encode(), value=encoded(event).encode(),
+                         on_delivery=lambda error, message: None)
+
+    return StatusReplay(account_id, lookup, send)
+
+
 class Reporter:
     def __init__(self, producer, path, *, account_id, account_num_id,
                  account_topic="account-details", order_topic="order-status", delivery_timeout=10):
@@ -118,6 +146,8 @@ class Reporter:
         self.db.execute("""CREATE TABLE IF NOT EXISTS report_outbox (
             id INTEGER PRIMARY KEY, account TEXT NOT NULL, topic TEXT NOT NULL,
             message_key TEXT NOT NULL, payload TEXT NOT NULL)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS report_order_command
+            ON report_orders(account,json_extract(payload,'$.command_id')) WHERE json_valid(payload)""")
         self.db.commit()
         self._seen = set()
 
@@ -215,6 +245,12 @@ class Reporter:
                     raise ValueError("Order creation time changed")
                 if result["filled_quantity"] < previous["filled_quantity"]:
                     raise ValueError("Cumulative fill regressed")
+                for name in ("command_id", "client_order_id"):
+                    if previous.get(name) and result.setdefault(name, previous[name]) != previous[name]:
+                        raise ValueError("Broker ticket changed command identity")
+                terminal = {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}
+                if previous["status"] in terminal and result["status"] not in terminal:
+                    return False
                 meaningful = lambda value: {k: v for k, v in value.items() if k not in {"sequence", "updated_at"}}
                 if meaningful(result) == meaningful(previous):
                     pending = self.db.execute("SELECT 1 FROM report_outbox WHERE account=? AND topic=? AND message_key=?",

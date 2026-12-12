@@ -52,6 +52,35 @@ def events(producer):
     return [json.loads(item[2]) for item in producer.sent]
 
 
+def test_exact_replay_preserves_command_and_waits_for_pending_stream(tmp_path):
+    from datetime import datetime, timezone
+    from starwealth.reporting import status_replay
+    producer = Producer()
+    report = reporter(tmp_path, producer)
+    report.queue_order(order())
+    report.flush()
+    final = order(status="CANCELED", filled_quantity=3, average_fill_price=100)
+    del final["command_id"]
+    report.queue_order(final)
+
+    def replay():
+        worker = status_replay(tmp_path / "reports.sqlite3", "STAR-DONG", 24, producer, "order-status")
+        worker.accept({"type":"REPLAY_ORDER_STATUS","account_id":"STAR-DONG","target_command_id":"command-1",
+                       "ts":datetime.now(timezone.utc).isoformat()})
+        worker.close()
+    replay()
+    assert len(producer.sent) == 1
+    report.flush()
+    assert not report.queue_order(order(status="PENDING_CANCEL", filled_quantity=3, average_fill_price=100))
+    with pytest.raises(ValueError, match="identity"):
+        report.queue_order(dict(final, command_id="wrong"))
+    report.close()
+    replay()
+    assert len(producer.sent) == 3
+    assert producer.sent[-1] == producer.sent[-2]
+    assert events(producer)[-1]["command_id"] == "command-1"
+
+
 def test_account_and_order_partition_keys_and_schema(tmp_path):
     producer = Producer()
     report = reporter(tmp_path, producer)

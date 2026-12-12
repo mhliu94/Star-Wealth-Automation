@@ -317,6 +317,16 @@ class Client:
                         and self.auth._fresh(self.state.get("trade"),"session2")):
                     return (*prepared, binding)
             market_check=None
+        # Two consecutive cancellations can rotate the trade key between
+        # validation and a read. Give waiting cancels priority, then take one
+        # consistent read under the existing write lock. No create has run.
+        with self._trade_phase():
+            self._validate_trade()
+            binding = self._trade_binding()
+            prepared = self._read_plan(order, max_notional)
+            if (binding == self._trade_binding() and self.auth._fresh(self.state.get("user"), "session")
+                    and self.auth._fresh(self.state.get("trade"), "session2")):
+                return (*prepared, binding)
         raise AuthenticationRequired("Session changed repeatedly while preparing; no order sent")
 
     def prepare_connections(self):
