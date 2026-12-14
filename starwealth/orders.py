@@ -137,7 +137,7 @@ def build_order(order, market, quote, account, *, now=None, max_notional=None):
     if max_notional is not None and quantity * estimate > number(max_notional, "max notional"):
         raise ValueError("Order exceeds max_notional")
     params = {**account, "orderType": 9 if order.kind == "market" else 3,
-              "direction": 1 if order.side == "buy" else 2, "marketCode": "US", "stockCode": order.symbol,
+              "direction": 1 if order.side == "buy" else 2, "marketCode": "us", "stockCode": order.symbol,
               "currency": "USD", "quantity": format(quantity, "f"), "expType": 1 if order.validity == "day" else 2}
     if price is not None:
         params["price"] = format(price, "f")

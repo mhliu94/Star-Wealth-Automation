@@ -18,6 +18,7 @@ def snapshot(status="OPEN", hour=12):
 def test_limit_session_flags(session, status, flag):
     now, market, quote = snapshot(status)
     plan = build_order(Order("AAPL", "buy", "1", session=session, price="100.00"), market, quote, {}, now=now)
+    assert plan["params"]["marketCode"] == "us"
     assert plan["params"].get("timeInForce") == flag
     assert plan["params"]["expType"] == 1
     assert plan["params"]["orderType"] == 3

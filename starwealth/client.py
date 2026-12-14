@@ -208,7 +208,7 @@ class Client:
         raise ProtocolError("Account pagination exceeded max_pages; no partial snapshot returned")
 
     def bid_ask(self, symbol, order_type=3, session=2, direction=1):
-        params = {**self.account_params(), "marketCode": "US", "stockCode": symbol,
+        params = {**self.account_params(), "marketCode": "us", "stockCode": symbol,
                   "orderType": order_type, "direction": direction}
         if session is not None:
             params["timeInForce"] = session
